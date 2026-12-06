@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Teleprompter por voz</title>
+<style>
+  :root { --fs: 40px; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0b0b; color: #f2f2f2; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .hidden { display: none !important; }
+
+  /* Editor */
+  #editor { display: flex; flex-direction: column; gap: 12px; padding: 16px; height: 100%; max-width: 900px; margin: 0 auto; }
+  #editor h1 { font-size: 20px; margin: 0; }
+  #script { flex: 1; min-height: 180px; width: 100%; padding: 12px; font-size: 17px; line-height: 1.45; background: #161616; color: #f2f2f2; border: 1px solid #333; border-radius: 10px; resize: none; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  label { font-size: 14px; color: #bbb; display: flex; align-items: center; gap: 6px; }
+  select, input[type=range] { background: #161616; color: #f2f2f2; border: 1px solid #333; border-radius: 8px; padding: 6px; }
+  button { font-size: 16px; padding: 10px 16px; border-radius: 10px; border: 0; background: #2d2d2d; color: #fff; cursor: pointer; }
+  button.primary { background: #f5c518; color: #111; font-weight: 700; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #warn { color: #ffb4b4; font-size: 14px; line-height: 1.4; }
+  .note { font-size: 13px; color: #8a8a8a; line-height: 1.4; }
+
+  /* Teleprompter */
+  #prompter { position: fixed; inset: 0; display: flex; flex-direction: column; background: #000; }
+  #status { padding: 8px 12px; font-size: 13px; color: #9a9a9a; border-bottom: 1px solid #1d1d1d; display: flex; justify-content: space-between; gap: 8px; }
+  #status .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #666; margin-right: 6px; }
+  #status.live .dot { background: #3ddc84; }
+  #heard { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 60%; text-align: right; }
+  #stage { flex: 1; overflow-y: auto; padding: 30vh 18px 60vh; scroll-behavior: auto; -webkit-overflow-scrolling: touch; }
+  #text { font-size: var(--fs); line-height: 1.45; font-weight: 600; max-width: 1000px; margin: 0 auto; }
+  .w { color: #fff; border-radius: 6px; padding: 0 1px; cursor: pointer; }
+  .w.read { color: #5b5b5b; }
+  .w.cur { background: #f5c518; color: #000; }
+  #bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid #1d1d1d; justify-content: center; background: #0b0b0b; }
+  #bar button { padding: 9px 14px; font-size: 15px; }
+</style>
+</head>
+<body>
+
+<section id="editor">
+  <h1>Teleprompter por voz</h1>
+  <textarea id="script" placeholder="Pega aquí tu guion. El texto avanza a medida que lo vas leyendo en voz alta."></textarea>
+  <div class="row">
+    <label>Idioma
+      <select id="lang">
+        <option value="es-PE">Español (Perú)</option>
+        <option value="es-419">Español (Latinoamérica)</option>
+        <option value="es-MX">Español (México)</option>
+        <option value="es-ES">Español (España)</option>
+        <option value="en-US">English (US)</option>
+      </select>
+    </label>
+    <label>Letra
+      <input type="range" id="fsEditor" min="24" max="90" value="40">
+    </label>
+  </div>
+  <div class="row">
+    <button class="primary" id="startBtn">Iniciar teleprompter</button>
+    <button id="clearBtn">Borrar guion</button>
+  </div>
+  <div id="warn" class="hidden"></div>
+  <div class="note">El guion se guarda solo en este dispositivo (en el navegador) y no se envía a ningún servidor propio. El reconocimiento de voz lo hace el navegador y puede enviar el audio a Google o Apple, por lo que necesita internet. Al iniciar, el navegador te pedirá permiso para usar el micrófono.</div>
+</section>
+
+<section id="prompter" class="hidden">
+  <div id="status"><span><span class="dot"></span><span id="stateTxt">Detenido</span></span><span id="heard"></span></div>
+  <div id="stage"><div id="text"></div></div>
+  <div id="bar">
+    <button id="micBtn" class="primary">Pausar</button>
+    <button id="smaller">A−</button>
+    <button id="bigger">A+</button>
+    <button id="restartBtn">Reiniciar</button>
+    <button id="backBtn">Editar</button>
+  </div>
+</section>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  var words = [];          // {el, n}
+  var pos = 0;             // índice de la palabra actual
+  var sessionStart = 0;    // posición al iniciar la sesión de reconocimiento actual
+  var shown = 0;           // última posición pintada
+  var rec = null;
+  var active = false;      // el usuario quiere que escuche
+  var fs = 40;
+  var wakeLock = null;
+  var LOOK = 8;            // cuántas palabras hacia adelante se busca coincidencia
+
+  /* ---------- utilidades ---------- */
+  function norm(s) {
+    return s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]/g, "");
+  }
+  function lev(a, b) {
+    var m = a.length, n = b.length, i, j, prev, cur, tmp;
+    prev = []; for (j = 0; j <= n; j++) prev[j] = j;
+    for (i = 1; i <= m; i++) {
+      cur = [i];
+      for (j = 1; j <= n; j++) {
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+      tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[n];
+  }
+  function similar(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    var min = Math.min(a.length, b.length);
+    if (min >= 4 && (a.indexOf(b) === 0 || b.indexOf(a) === 0)) return true;
+    if (a.length >= 5 && b.length >= 5 && lev(a, b) <= 1) return true;
+    return false;
+  }
+  function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+  /* ---------- armado del texto ---------- */
+  function build(text) {
+    var box = $("text");
+    box.textContent = "";
+    words = [];
+    var lines = text.split(/\r?\n/);
+    lines.forEach(function (line, li) {
+      var toks = line.split(/\s+/).filter(function (t) { return t.length; });
+      toks.forEach(function (t) {
+        var s = document.createElement("span");
+        s.className = "w";
+        s.textContent = t;
+        var idx = words.length;
+        s.addEventListener("click", function () { jumpTo(idx); });
+        words.push({ el: s, n: norm(t) });
+        box.appendChild(s);
+        box.appendChild(document.createTextNode(" "));
+      });
+      if (li < lines.length - 1) box.appendChild(document.createElement("br"));
+    });
+    pos = 0; sessionStart = 0; shown = 0;
+    paint(true);
+  }
+
+  function paint(full) {
+    var i, from, to;
+    if (!words.length) return;
+    if (full) { from = 0; to = words.length - 1; }
+    else { from = Math.max(0, Math.min(shown, pos) - 1); to = Math.min(words.length - 1, Math.max(shown, pos) + 1); }
+    for (i = from; i <= to; i++) {
+      var c = i < pos ? "w read" : (i === pos ? "w cur" : "w");
+      if (words[i].el.className !== c) words[i].el.className = c;
+    }
+    shown = pos;
+    var cur = words[Math.min(pos, words.length - 1)].el;
+    var stage = $("stage");
+    var delta = cur.getBoundingClientRect().top - stage.getBoundingClientRect().top - stage.clientHeight * 0.30;
+    if (Math.abs(delta) > 4) stage.scrollBy({ top: delta, behavior: full ? "auto" : "smooth" });
+  }
+
+  /* ---------- alineación voz → guion ---------- */
+  function align(tokens, start) {
+    var p = start;
+    for (var k = 0; k < tokens.length; k++) {
+      var nt = norm(tokens[k]);
+      if (!nt) continue;
+      var limit = Math.min(words.length, p + LOOK);
+      // palabras cortas ("de", "la", "que"): solo se aceptan muy cerca para evitar saltos falsos
+      if (nt.length <= 3) limit = Math.min(limit, p + 3);
+      for (var i = p; i < limit; i++) {
+        var wn = words[i].n;
+        if (!wn) continue;
+        if (similar(wn, nt)) { p = i + 1; break; }
+      }
+    }
+    return p;
+  }
+
+  function onResult(e) {
+    var full = "";
+    for (var i = 0; i < e.results.length; i++) full += " " + e.results[i][0].transcript;
+    full = full.trim();
+    if (!full) return;
+    var tokens = full.split(/\s+/);
+    $("heard").textContent = tokens.slice(-6).join(" ");
+    var np = align(tokens, sessionStart);
+    if (np > pos) { pos = Math.min(np, words.length - 1); paint(false); }
+  }
+
+  /* ---------- reconocimiento ---------- */
+  function setState(on, txt) {
+    $("status").className = on ? "live" : "";
+    $("stateTxt").textContent = txt;
+  }
+
+  function startRec() {
+    if (!SR) return;
+    rec = new SR();
+    rec.lang = $("lang").value;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    sessionStart = pos;
+    rec.onstart = function () { setState(true, "Escuchando"); };
+    rec.onresult = onResult;
+    rec.onerror = function (ev) {
+      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+        active = false;
+        setState(false, "Micrófono bloqueado: permite el acceso en el navegador (y abre la página desde https://)");
+        $("micBtn").textContent = "Reanudar";
+      } else if (ev.error === "network") {
+        setState(false, "Sin conexión al servicio de voz. Revisa tu internet.");
+      } else if (ev.error === "audio-capture") {
+        active = false;
+        setState(false, "No se detecta micrófono");
+        $("micBtn").textContent = "Reanudar";
+      }
+      // "no-speech" y "aborted" se ignoran: se reinicia solo
+    };
+    rec.onend = function () {
+      if (active) { setTimeout(function () { if (active) startRec(); }, 250); }
+      else setState(false, "Detenido");
+    };
+    try { rec.start(); } catch (err) { setState(false, "No se pudo iniciar: " + err.message); }
+  }
+
+  function stopRec() {
+    active = false;
+    if (rec) { try { rec.onend = null; rec.abort(); } catch (e) {} rec = null; }
+    setState(false, "Detenido");
+  }
+
+  function jumpTo(i) {
+    pos = i; paint(false);
+    if (active && rec) { try { rec.abort(); } catch (e) {} } // onend reinicia con nueva posición
+  }
+
+  async function keepAwake() {
+    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+  function releaseAwake() { try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch (e) {} }
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible" && !$("prompter").classList.contains("hidden")) keepAwake();
+  });
+
+  /* ---------- interfaz ---------- */
+  function setFs(v) {
+    fs = Math.max(20, Math.min(120, v));
+    document.documentElement.style.setProperty("--fs", fs + "px");
+    $("fsEditor").value = Math.min(90, fs);
+    safeSet("tp_fs", String(fs));
+  }
+
+  $("startBtn").addEventListener("click", function () {
+    var text = $("script").value.trim();
+    if (!text) { $("script").focus(); return; }
+    safeSet("tp_script", $("script").value);
+    safeSet("tp_lang", $("lang").value);
+    $("editor").classList.add("hidden");
+    $("prompter").classList.remove("hidden");
+    build(text);
+    keepAwake();
+    active = true;
+    $("micBtn").textContent = "Pausar";
+    startRec(); // dentro del clic: necesario para que el navegador pida el micrófono
+  });
+
+  $("micBtn").addEventListener("click", function () {
+    if (active) { stopRec(); $("micBtn").textContent = "Reanudar"; }
+    else { active = true; $("micBtn").textContent = "Pausar"; startRec(); }
+  });
+  $("restartBtn").addEventListener("click", function () {
+    pos = 0; sessionStart = 0; paint(true);
+    $("stage").scrollTo({ top: 0 });
+    if (active && rec) { try { rec.abort(); } catch (e) {} }
+  });
+  $("backBtn").addEventListener("click", function () {
+    stopRec(); releaseAwake();
+    $("prompter").classList.add("hidden");
+    $("editor").classList.remove("hidden");
+  });
+  $("bigger").addEventListener("click", function () { setFs(fs + 4); paint(false); });
+  $("smaller").addEventListener("click", function () { setFs(fs - 4); paint(false); });
+  $("fsEditor").addEventListener("input", function () { setFs(parseInt(this.value, 10)); });
+  $("clearBtn").addEventListener("click", function () { $("script").value = ""; safeSet("tp_script", ""); });
+  $("script").addEventListener("input", function () { safeSet("tp_script", this.value); });
+
+  /* ---------- arranque ---------- */
+  var saved = safeGet("tp_script"); if (saved) $("script").value = saved;
+  var sl = safeGet("tp_lang"); if (sl) $("lang").value = sl;
+  var sf = parseInt(safeGet("tp_fs"), 10); setFs(isNaN(sf) ? 40 : sf);
+
+  if (!SR) {
+    var w = $("warn");
+    w.textContent = "Este navegador no ofrece reconocimiento de voz. Usa Chrome en Android o Safari en iPhone.";
+    w.classList.remove("hidden");
+    $("startBtn").disabled = true;
+  } else if (location.protocol === "file:") {
+    var w2 = $("warn");
+    w2.textContent = "Estás abriendo el archivo directamente desde el dispositivo (file://). Muchos navegadores bloquean el micrófono así. Si falla, publícalo en una dirección https://.";
+    w2.classList.remove("hidden");
+  }
+
+  // exposición mínima para pruebas
+  window.__tp = { norm: norm, similar: similar, align: align, setWords: function (arr) { words = arr.map(function (t) { return { n: norm(t) }; }); } };
+})();
+</script>
+</body>
+</html>
